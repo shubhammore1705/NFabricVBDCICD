@@ -16,7 +16,6 @@ env:
   GITDIRECTORY: ${{ vars.GITDIRECTORY }}
   DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
   ETL_PIPELINE_NAME: ${{ vars.ETL_PIPELINE_NAME }}
-  TARGET_LAKEHOUSE: ${{ vars.TARGET_LAKEHOUSE }}
   ITEMS_IN_SCOPE: >-
     ${{ github.event.inputs.items_in_scope
         || '[Notebook,DataPipeline,Lakehouse,SemanticModel,Report,VariableLibrary,Warehouse,CopyJob]' }}
@@ -39,7 +38,7 @@ jobs:
       - name: Validate repository variables
         run: |
           missing=0
-          for v in GITDIRECTORY DEPLOY_DIR ETL_PIPELINE_NAME TARGET_LAKEHOUSE; do
+          for v in GITDIRECTORY DEPLOY_DIR ETL_PIPELINE_NAME; do
             if [ -z "${!v}" ]; then
               echo "::error::Repository variable $v is not set (Settings > Secrets and variables > Actions > Variables)."
               missing=1
@@ -98,7 +97,7 @@ jobs:
           client-id: ${{ secrets.AZCLIENTID }}
           tenant-id: ${{ secrets.AZTENANTID }}
           allow-no-subscriptions: true
-         
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -116,8 +115,11 @@ jobs:
           echo "${VAR_NAME}=${{ vars.WORKSPACE_NAME }}" >> "$GITHUB_ENV"
 
       - name: Apply lakehouse name to parameter.yml
+        env:
+          LHDBNAME: ${{ vars.LHDBNAME }}
         run: |
-          sed -i "s|__TARGET_LAKEHOUSE__|${TARGET_LAKEHOUSE}|g" "${GITDIRECTORY}/parameter.yml"
+          if [ -z "$LHDBNAME" ]; then echo "::error::Environment variable LHDBNAME is not set"; exit 1; fi
+          sed -i "s|__LHDBNAME__|${LHDBNAME}|g" "${GITDIRECTORY}/parameter.yml"
 
       - name: Run fabric-cicd deployment
         run: |
@@ -206,12 +208,14 @@ jobs:
           echo "${VAR_NAME}=${{ vars.WORKSPACE_NAME }}" >> "$GITHUB_ENV"
 
       - name: Repair semantic model connections
+        env:
+          LHDBNAME: ${{ vars.LHDBNAME }}
         run: |
           python "${DEPLOY_DIR}/post-deploy-semantic-model-repair.py" \
             --aztenantid "$AZTENANTID" \
             --azclientid "$AZCLIENTID" \
             --target_env "${GITHUB_REF_NAME}" \
-            --target_lakehouse "$TARGET_LAKEHOUSE"
+            --target_lakehouse "$LHDBNAME"
 
   # -------------------------------------------------------------------------
   # Stage 4: BuildWHDacpac (dependsOn: MainETLRun) - Windows agent
