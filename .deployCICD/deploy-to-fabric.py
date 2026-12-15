@@ -1,317 +1,105 @@
-name: Fabric_ContinousDeployment_Pipeline
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 
-on:
-  push:
-    branches: [dev, test, prod]
-  workflow_dispatch:
-    inputs:
-      items_in_scope:
-        description: 'Fabric items to deploy'
-        required: true
-        default: '[Notebook,DataPipeline,Lakehouse,SemanticModel,Report,VariableLibrary,Warehouse,CopyJob]'
+"""
+Example demonstrating:  
+1. Access variable group values from Python. Note for sensitive variables ensure the variable group is linked to key vault. See https://learn.microsoft.com/en-us/azure/devops/pipelines/library/link-variable-groups-to-key-vaults?view=azure-devops
+2. Use of a Service Principal Name (SPN) with federated identity (OIDC, no client secret). The workflow signs in with azure/login and this script reuses that session through the AzureCliCredential class.
+3. Use the Fabric reset APIs to lookup the workspace ID based on workspace name
+4. Using enable_shortcut_publish feature flag to deploy Lakehouse shortcuts
+5. Using debug log level
+"""
+# START-EXAMPLE
 
-env:
-  # Names come from repository variables (Settings > Secrets and variables > Actions > Variables).
-  # GitHub does not allow variables in `on.push.paths`, so the 'changes' job does that filtering instead.
-  GITDIRECTORY: ${{ vars.GITDIRECTORY }}
-  DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
-  ETL_PIPELINE_NAME: ${{ vars.ETL_PIPELINE_NAME }}
-  TARGET_LAKEHOUSE: ${{ vars.TARGET_LAKEHOUSE }}
-  ITEMS_IN_SCOPE: >-
-    ${{ github.event.inputs.items_in_scope
-        || '[Notebook,DataPipeline,Lakehouse,SemanticModel,Report,VariableLibrary,Warehouse,CopyJob]' }}
+# argparse is required to gracefully deal with the arguments
+import os,argparse, requests, ast
+from fabric_cicd import FabricWorkspace, publish_all_items, unpublish_all_orphan_items,change_log_level,append_feature_flag
+from azure.identity import AzureCliCredential
 
-permissions:
-  id-token: write
-  contents: read
+# function to return the workspace ID
+def get_workspace_id(p_ws_name, p_token):
+    url = "https://api.fabric.microsoft.com/v1/workspaces"
+    headers = {
+        "Authorization": f"Bearer {p_token.token}",
+        "Content-Type": "application/json"
+    }
 
-jobs:
-  # -------------------------------------------------------------------------
-  # Stage 0: Changes - replaces the static `paths:` trigger filter.
-  #          Deploys only when GITDIRECTORY, DEPLOY_DIR or this workflow file changed.
-  # -------------------------------------------------------------------------
-  changes:
-    name: Detect relevant changes
-    runs-on: ubuntu-latest
-    outputs:
-      should_deploy: ${{ steps.filter.outputs.should_deploy }}
-    steps:
-      - name: Validate repository variables
-        run: |
-          missing=0
-          for v in GITDIRECTORY DEPLOY_DIR ETL_PIPELINE_NAME TARGET_LAKEHOUSE; do
-            if [ -z "${!v}" ]; then
-              echo "::error::Repository variable $v is not set (Settings > Secrets and variables > Actions > Variables)."
-              missing=1
-            fi
-          done
-          exit $missing
+    response = requests.get(url, headers=headers)
+    ws_id =''
+    if response.status_code == 200:
+        workspaces = response.json()["value"]
+        for workspace in workspaces:
+            if workspace["displayName"] == p_ws_name:
+                ws_id = workspace["id"] 
+                return workspace["id"]
+        if ws_id == '':
+            return f"Error: Workspace {p_ws_name} could not found."
+    else:
+        return f"Error: {response.status_code}, {response.text}"
 
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+# --- Feature Flags and Logging ---
+append_feature_flag("enable_shortcut_publish")
+# set log level
+change_log_level("DEBUG")
 
-      - name: Check changed paths
-        id: filter
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          if [ "$EVENT_NAME" != "push" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            echo "Not a regular push - deploying."
-            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+# parse arguments from yaml pipeline. These are typically secrets from a variable group linked to an Azure Key Vault
+parser = argparse.ArgumentParser(description='Process Azure Pipeline arguments.')
+parser.add_argument('--target_env',type=str, help= 'target environment')
 
-          WORKFLOW_FILE="${GITHUB_WORKFLOW_REF#"${GITHUB_REPOSITORY}/"}"
-          WORKFLOW_FILE="${WORKFLOW_FILE%%@*}"
+parser.add_argument('--items_in_scope',type=str, help= 'Defines the item types to be deployed')
+args = parser.parse_args()
+item_types_in_scope = args.items_in_scope
 
-          if ! CHANGED="$(git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA")"; then
-            echo "Could not diff against previous commit - deploying."
-            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Changed files:"; echo "$CHANGED"
+#get the token#
+print('Obtaining token...')
+# Reuses the federated (OIDC) session created by the azure/login workflow step - no secret involved.
+token_credential = AzureCliCredential()
 
-          if echo "$CHANGED" | grep -qE "^(${GITDIRECTORY}/|${DEPLOY_DIR}/|${WORKFLOW_FILE}$)"; then
-            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No relevant changes - skipping deployment."
-            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
-          fi
+# get target environment name
+tgtenv = args.target_env
+print(f'Target environment set to {tgtenv}')
 
-  # -------------------------------------------------------------------------
-  # Stage 1: DeployToFabric - Deploy Fabric items using OIDC
-  # -------------------------------------------------------------------------
-  deploy-to-fabric:
-    name: Deploy to Fabric Workspace
-    needs: changes
-    if: needs.changes.outputs.should_deploy == 'true'
-    runs-on: ubuntu-latest
-    environment: ${{ github.ref_name }}
-    steps:
-      - uses: actions/checkout@v4
+# determine the target workspace using the variable group which stores the target workspace name in a variable with the naming convention "[tgtenv]WorkspaceName"
+ws_name = f'{tgtenv}WorkspaceName'
+print(f'Variable group to determine workspace is set to {ws_name}')
 
-      - name: Azure login (OIDC)
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZCLIENTID }}
-          tenant-id: ${{ secrets.AZTENANTID }}
-          allow-no-subscriptions: true
-         
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+# define workspace name to be deployed to based on value in variable group based on target environment name. This variable group is not linked to a Key Vault hence the values can be access through os.environ 
+workspace_name = os.environ[ws_name.upper()]
+print(f'Obtaining GUID for {workspace_name}')
 
-      - name: Install fabric-cicd
-        run: |
-          python -m pip install --upgrade pip
-          pip install fabric-cicd azure-identity requests
+# generating the token used to call the Fabric REST API
+resource = 'https://api.fabric.microsoft.com/'
+scope = f'{resource}.default'
+print(f'scope set to {scope}')
+token = token_credential.get_token(scope)
 
-      - name: Export workspace-name env var for deploy-to-fabric.py
-        run: |
-          TARGET_ENV="${GITHUB_REF_NAME}"
-          VAR_NAME="$(echo "${TARGET_ENV}WORKSPACENAME" | tr '[:lower:]' '[:upper:]')"
-          echo "${VAR_NAME}=${{ vars.WORKSPACE_NAME }}" >> "$GITHUB_ENV"
+# call the workspace ID lookup function
+lookup_response = get_workspace_id(workspace_name, token)
+if lookup_response.startswith("Error"):
+    errmsg=f"{lookup_response}. Perhaps workspace name is set incorrectly in the variable group of does not map to environment name + 'WorkspaceName'"
+    raise ValueError(errmsg)
+else:
+    wks_id = lookup_response
+    print(f"Workspace ID for {workspace_name} set to {wks_id}")
 
-      - name: Apply lakehouse name to parameter.yml
-        run: |
-          sed -i "s|__TARGET_LAKEHOUSE__|${TARGET_LAKEHOUSE}|g" "${GITDIRECTORY}/parameter.yml"
+# set repo folder based on the variable group value of gitDirectory
+repository_directory = os.environ["GITDIRECTORY"]
 
-      - name: Run fabric-cicd deployment
-        run: |
-          python "${DEPLOY_DIR}/deploy-to-fabric.py" \
-            --target_env "${GITHUB_REF_NAME}" \
-            --items_in_scope "$ITEMS_IN_SCOPE"
+# convert the item types argument into a valid list
+item_types = args.items_in_scope.strip("[]").split(",")
 
-  # -------------------------------------------------------------------------
-  # Stage 2: MainETLRun (dependsOn: DeployToFabric) - Run ingestion pipeline
-  # -------------------------------------------------------------------------
-  main-etl-run:
-    name: Run Main ETL Pipeline
-    needs: deploy-to-fabric
-    runs-on: ubuntu-latest
-    environment: ${{ github.ref_name }}
-    env:
-      AZTENANTID: ${{ secrets.AZTENANTID }}
-      AZCLIENTID: ${{ secrets.AZCLIENTID }}
-    steps:
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+# Initialize the FabricWorkspace object with the required parameters
+target_workspace = FabricWorkspace(
+    workspace_id=wks_id,
+    environment=tgtenv,
+    repository_directory=repository_directory,
+    item_type_in_scope=item_types,
+    token_credential=token_credential,
+)
 
-      - name: Install Fabric CLI
-        run: |
-          python -m pip install --upgrade pip
-          pip install ms-fabric-cli
+# Publish items to the workspace
+print(f'Publish branch to workspace...')
+publish_all_items(target_workspace)
 
-      - name: Configure Fabric CLI
-        run: fab config set encryption_fallback_enabled true
-
-      - name: Authenticate to Fabric (federated credential)
-        run: |
-          OIDC_TOKEN="$(curl -sS \
-            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=api://AzureADTokenExchange" \
-            | jq -r '.value')"
-          echo "::add-mask::${OIDC_TOKEN}"
-          fab auth login -u "$AZCLIENTID" \
-            --federated-token "$OIDC_TOKEN" \
-            --tenant "$AZTENANTID"
-
-      - name: Run API Ingestion Pipeline
-        run: |
-          WORKSPACE_NAME="${{ vars.WORKSPACE_NAME }}"
-          echo "Workspace: $WORKSPACE_NAME"
-          fab job run "$WORKSPACE_NAME.workspace/${ETL_PIPELINE_NAME}.datapipeline"
-
-  # -------------------------------------------------------------------------
-  # Stage 3: RunSemanticModelConnRepair (dependsOn: MainETLRun)
-  #          Repair semantic models using an existing Fabric SQL connection
-  # -------------------------------------------------------------------------
-  semantic-model-repair:
-    name: Run Semantic Model Conn Repair
-    needs: main-etl-run
-    runs-on: ubuntu-latest
-    environment: ${{ github.ref_name }}
-    env:
-      AZTENANTID: ${{ secrets.AZTENANTID }}
-      AZCLIENTID: ${{ secrets.AZCLIENTID }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Azure login (OIDC)
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZCLIENTID }}
-          tenant-id: ${{ secrets.AZTENANTID }}
-          allow-no-subscriptions: true
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install REST API dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install azure-identity requests
-
-      - name: Export workspace-name env var for the script
-        run: |
-          TARGET_ENV="${GITHUB_REF_NAME}"
-          VAR_NAME="$(echo "${TARGET_ENV}WORKSPACENAME" | tr '[:lower:]' '[:upper:]')"
-          echo "${VAR_NAME}=${{ vars.WORKSPACE_NAME }}" >> "$GITHUB_ENV"
-
-      - name: Repair semantic model connections
-        run: |
-          python "${DEPLOY_DIR}/post-deploy-semantic-model-repair.py" \
-            --aztenantid "$AZTENANTID" \
-            --azclientid "$AZCLIENTID" \
-            --target_env "${GITHUB_REF_NAME}" \
-            --target_lakehouse "$TARGET_LAKEHOUSE"
-
-  # -------------------------------------------------------------------------
-  # Stage 4: BuildWHDacpac (dependsOn: MainETLRun) - Windows agent
-  # -------------------------------------------------------------------------
-  build-wh-dacpac:
-    name: Build WH SQL Endpoint DACPAC
-    needs: main-etl-run
-    runs-on: windows-latest
-    environment: ${{ github.ref_name }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Pin SDK to .NET 8 (global.json)
-        shell: pwsh
-        run: |
-          $sdk = (dotnet --list-sdks | Select-String '^8\.' | Select-Object -First 1).ToString().Split(' ')[0]
-          if (-not $sdk) { throw "No .NET 8 SDK found" }
-          Write-Host "Pinning to SDK: $sdk"
-          @{ sdk = @{ version = $sdk; rollForward = "latestFeature" } } |
-            ConvertTo-Json | Set-Content global.json
-          dotnet --version
-
-      - name: Build Warehouse SQL project
-        shell: pwsh
-        env:
-          WHDBName: ${{ vars.WHDBNAME }}
-        run: |
-          $folder = "${env:WHDBName}.Warehouse"
-          Write-Host "Looking for project in folder: $folder"
-          $proj = Get-ChildItem -Recurse -Filter "*.sqlproj" |
-                    Where-Object { $_.Directory.Name -eq $folder } |
-                    Select-Object -First 1 -ExpandProperty FullName
-          if (-not $proj) { throw "Could not locate $folder/*.sqlproj" }
-          Write-Host "Found project: $proj"
-          dotnet build "$proj" -c Release
-
-      - name: Collect WH DACPAC
-        shell: pwsh
-        run: |
-          $stage = "artifact-staging"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Get-ChildItem -Recurse -Filter *.dacpac | Copy-Item -Destination $stage
-
-      - name: Publish WH DACPAC artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wh-drop
-          path: artifact-staging/**/*.dacpac
-          if-no-files-found: error
-
-  # -------------------------------------------------------------------------
-  # Stage 5: WHDeploy (dependsOn: BuildWHDacpac) - Windows agent
-  #          Deploy Warehouse DACPAC using an OIDC-acquired SQL access token
-  # -------------------------------------------------------------------------
-  wh-deploy:
-    name: Deploy DACPAC to Fabric Warehouse SQL Endpoint
-    needs: build-wh-dacpac
-    runs-on: windows-latest
-    environment: ${{ github.ref_name }}
-    env:
-      SQLENDPOINTCONN: ${{ secrets.SQLENDPOINTCONN }}
-      WHDBName: ${{ vars.WHDBNAME }}
-    steps:
-      - name: Azure login (OIDC)
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZCLIENTID }}
-          tenant-id: ${{ secrets.AZTENANTID }}
-          allow-no-subscriptions: true
-
-      - name: Download WH DACPAC artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: wh-drop
-          path: wh-drop
-
-      - name: Publish DACPAC with SqlPackage
-        shell: pwsh
-        run: |
-          dotnet tool install -g Microsoft.sqlpackage --version 162.*
-
-          $dacpac = Get-ChildItem "wh-drop" -Recurse -Filter "$($env:WHDBName)*.dacpac" |
-                      Select-Object -First 1 -ExpandProperty FullName
-          if (-not $dacpac) { throw "WH DACPAC not found" }
-
-          $token = az account get-access-token `
-            --resource https://database.windows.net/ `
-            --query accessToken -o tsv
-
-          & "$env:USERPROFILE\.dotnet\tools\sqlpackage.exe" `
-            /Action:Publish `
-            /SourceFile:"$dacpac" `
-            /TargetServerName:"$env:SQLENDPOINTCONN" `
-            /TargetDatabaseName:"$env:WHDBName" `
-            /AccessToken:"$token" `
-            /p:VerifyDeployment=False `
-            /p:BlockOnPossibleDataLoss=False `
-            /p:AllowIncompatiblePlatform=True
+# Unpublish orphaned items from the workspace
+unpublish_all_orphan_items(target_workspace)
