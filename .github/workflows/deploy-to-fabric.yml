@@ -97,7 +97,7 @@ jobs:
           client-id: ${{ secrets.AZCLIENTID }}
           tenant-id: ${{ secrets.AZTENANTID }}
           allow-no-subscriptions: true
-
+         
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -167,7 +167,12 @@ jobs:
         run: |
           WORKSPACE_NAME="${{ vars.WORKSPACE_NAME }}"
           echo "Workspace: $WORKSPACE_NAME"
-          fab job run "$WORKSPACE_NAME.workspace/${ETL_PIPELINE_NAME}.datapipeline"
+          # The pipeline is created in a later lab; skip (with a warning) until it has been deployed to the workspace.
+          if fab ls "$WORKSPACE_NAME.workspace" | grep -qF "${ETL_PIPELINE_NAME}.DataPipeline"; then
+            fab job run "$WORKSPACE_NAME.workspace/${ETL_PIPELINE_NAME}.datapipeline"
+          else
+            echo "::warning::Pipeline '${ETL_PIPELINE_NAME}' was not found in '$WORKSPACE_NAME'. Skipping the ETL run."
+          fi
 
   # -------------------------------------------------------------------------
   # Stage 3: RunSemanticModelConnRepair (dependsOn: MainETLRun)
