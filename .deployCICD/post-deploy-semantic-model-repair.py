@@ -3,7 +3,7 @@ Post-deployment semantic model connection repair script.
 Adapted from FabricDevCamp/fabric-devops pattern.
 Runs on the GitHub Actions runner (not as a Fabric notebook) to avoid XMLA auth issues.
 Uses Fabric REST API and Power BI REST API authenticated with the federated (OIDC) session created by the azure/login workflow step.
-A client secret (--azspsecret) is optional and no longer passed by the workflow. It would only be used to create a NEW Fabric SQL connection; a Fabric connection stores its credential inside Fabric and cannot use federated identity, so the connection is normally created once in Fabric and reused here.
+No client secret is used. The Fabric SQL connection must already exist in the workspace (created once in Fabric, because a Fabric connection stores its credential inside Fabric) and is reused here.
 """
 
 import os, sys, time, base64, re, argparse, json, requests
@@ -139,8 +139,8 @@ def apply_replacements(definition, part_path, replacements):
     return False
 
 
-def find_or_create_connection(server, database, ws_id, lh_name, tenant_id, client_id, client_secret, headers):
-    """Find an existing SQL connection or create a new one."""
+def find_connection(ws_id, lh_name, headers):
+    """Find the existing SQL connection for the lakehouse endpoint. Connections are created once in Fabric."""
     display_name = f"Workspace[{ws_id}]-Lakehouse[{lh_name}]-SqlEndpoint"
 
     # Search existing connections
@@ -151,38 +151,8 @@ def find_or_create_connection(server, database, ws_id, lh_name, tenant_id, clien
                 print(f"  Reusing existing connection: {conn['id']}")
                 return conn["id"]
 
-    # Create new connection (a Fabric connection stores the credential, so a client secret is required here)
-    if not client_secret:
-        print(f"  Connection '{display_name}' not found and no client secret supplied. "
-              "Create it once in Fabric (Manage connections and gateways) with that exact name and "
-              "give the service principal the User role on it, then re-run.")
-        return None
-    body = {
-        "displayName": display_name,
-        "connectivityType": "ShareableCloud",
-        "privacyLevel": "Organizational",
-        "connectionDetails": {
-            "type": "SQL", "creationMethod": "Sql",
-            "parameters": [
-                {"value": server, "dataType": "Text", "name": "server"},
-                {"value": database, "dataType": "Text", "name": "database"}
-            ]
-        },
-        "credentialDetails": {
-            "credentials": {
-                "tenantId": tenant_id, "servicePrincipalClientId": client_id,
-                "servicePrincipalSecret": client_secret, "credentialType": "ServicePrincipal"
-            },
-            "singleSignOnType": "None", "connectionEncryption": "NotEncrypted",
-            "skipTestConnection": "false"
-        }
-    }
-    response = requests.post(f"{FABRIC_API}/connections", headers=headers, json=body)
-    if response.status_code in (200, 201):
-        conn_id = response.json()["id"]
-        print(f"  Created new connection: {conn_id}")
-        return conn_id
-    print(f"  Failed to create connection ({response.status_code}): {response.text}")
+    print(f"  Connection '{display_name}' not found. Create it once in Fabric (Manage connections and gateways) "
+          "with that exact name and give the service principal the User role on it, then re-run.")
     return None
 
 
@@ -237,7 +207,6 @@ def main():
     parser = argparse.ArgumentParser(description="Post-deployment semantic model connection repair.")
     parser.add_argument("--aztenantid", required=True)
     parser.add_argument("--azclientid", required=True)
-    parser.add_argument("--azspsecret", required=False, default=None)
     parser.add_argument("--target_env", required=True)
     parser.add_argument("--target_lakehouse", default="DemoLakehouse")
     args = parser.parse_args()
@@ -298,11 +267,7 @@ def main():
                 print("  Definition already correct")
 
             # Create/find connection, takeover, bind
-            conn_id = find_or_create_connection(
-                new_endpoint["server"], new_endpoint["database"],
-                ws_id, args.target_lakehouse,
-                args.aztenantid, args.azclientid, args.azspsecret, fabric_headers
-            )
+            conn_id = find_connection(ws_id, args.target_lakehouse, fabric_headers)
             if not conn_id:
                 failed = True
                 continue
